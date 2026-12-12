@@ -1,0 +1,16 @@
+# Scraped outputs and pagination state
+data/
+jobs_data.json
+jobs_data.csv
+job_links.json
+scraper_state.json
+
+# Python / environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Editor / OS
+.vscode/
+.DS_Store
