@@ -23,7 +23,8 @@ from typing import Any
 # Default Ollama settings (override with environment variables if desired)
 DEFAULT_OLLAMA_URL = os.environ.get("CAREERGAP_OLLAMA_URL", "http://localhost:11434/api/chat")
 DEFAULT_OLLAMA_MODEL = os.environ.get("CAREERGAP_OLLAMA_MODEL", "qwen3.5:4b")
-DEFAULT_NUM_CTX = int(os.environ.get("CAREERGAP_OLLAMA_NUM_CTX", "4096"))
+DEFAULT_NUM_CTX = int(os.environ.get("CAREERGAP_OLLAMA_NUM_CTX", "8192"))
+DEFAULT_MAX_DESC_CHARS = int(os.environ.get("CAREERGAP_OLLAMA_MAX_DESC_CHARS", "12000"))
 DEFAULT_TIMEOUT_SECONDS = int(os.environ.get("CAREERGAP_OLLAMA_TIMEOUT", "60"))
 
 
@@ -342,8 +343,17 @@ def build_keyword_pattern(skill: str) -> re.Pattern:
     return re.compile(prefix + escaped + suffix, re.IGNORECASE)
 
 
+# Short / ambiguous English words excluded from unconditional regex union
+# (left to the LLM to judge in context to avoid false positives like "go to market")
+AMBIGUOUS_UNION_SKILLS = {"c", "r", "go", "swift", "express", "react", "ai"}
+
 _COMPILED_FALLBACK_PATTERNS: list[tuple[str, re.Pattern]] = [
     (kw, build_keyword_pattern(kw)) for kw in FALLBACK_TECH_KEYWORDS
+]
+
+_COMPILED_SAFE_UNION_PATTERNS: list[tuple[str, re.Pattern]] = [
+    (kw, pat) for kw, pat in _COMPILED_FALLBACK_PATTERNS
+    if kw.lower() not in AMBIGUOUS_UNION_SKILLS
 ]
 
 
@@ -390,6 +400,14 @@ def deduplicate_skills(skills: list[str]) -> list[str]:
             if low not in by_lower:
                 by_lower[low] = norm
     return sorted(by_lower.values(), key=lambda s: s.lower())
+
+
+def extract_safe_regex_skills(text: str) -> list[str]:
+    """Extracts unambiguous core tech keywords safely for unioning with LLM results."""
+    if not text:
+        return []
+    found = [skill for skill, pattern in _COMPILED_SAFE_UNION_PATTERNS if pattern.search(text)]
+    return deduplicate_skills(found)
 
 
 def extract_skills_regex(text: str, extra_skills=None) -> list[str]:
@@ -631,6 +649,15 @@ def check_ollama_available(
         return False, f"Ollama unreachable at {tags_url}: {e}"
 
 
+def _truncate_description(desc: str, max_chars: int = DEFAULT_MAX_DESC_CHARS) -> str:
+    """Returns desc as-is up to max_chars; otherwise keeps head (2/3) + tail (1/3)."""
+    if len(desc) <= max_chars:
+        return desc
+    head_len = (max_chars * 2) // 3
+    tail_len = max_chars - head_len
+    return f"{desc[:head_len]}\n...[truncated]...\n{desc[-tail_len:]}"
+
+
 def extract_job_intelligence(
     title: str,
     description: str,
@@ -662,7 +689,8 @@ def extract_job_intelligence(
     if use_llm and (clean_desc or clean_title):
         schema = _build_extraction_schema(valid_roles)
         system_prompt = _build_system_prompt(valid_roles)
-        user_msg = f"Title: {clean_title}\nDescription:\n{clean_desc[:4500]}"
+        desc_for_llm = _truncate_description(clean_desc)
+        user_msg = f"Title: {clean_title}\nDescription:\n{desc_for_llm}"
         if platform_tags:
             user_msg += f"\nPlatform Tags: {', '.join(platform_tags[:25])}"
 
@@ -689,6 +717,8 @@ def extract_job_intelligence(
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
+            if body.get("done_reason") == "length":
+                raise ValueError(f"Ollama response hit context/length limit (num_ctx={num_ctx})")
             raw_content = (body.get("message") or {}).get("content", "")
             parsed = json.loads(raw_content)
 
@@ -697,7 +727,8 @@ def extract_job_intelligence(
             llm_tracks = parsed.get("role_tracks") or []
 
             if is_tech:
-                merged_skills = deduplicate_skills(list(llm_skills) + platform_tags)
+                safe_regex_skills = extract_safe_regex_skills(f"{clean_title}\n{clean_desc}")
+                merged_skills = deduplicate_skills(list(llm_skills) + safe_regex_skills + platform_tags)
                 bridge = catalog.link_job(merged_skills, llm_tracks)
             else:
                 merged_skills = []

@@ -31,7 +31,9 @@ from llm_skill_extractor import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     check_ollama_available,
+    deduplicate_skills,
     extract_job_intelligence,
+    extract_safe_regex_skills,
     get_roadmap_catalog,
 )
 
@@ -131,6 +133,8 @@ def main() -> None:
     parser.add_argument("--only-zero-skills", action="store_true", help="Only process jobs with 0 skills")
     parser.add_argument("--fix-metadata", action="store_true", help="Also re-run fixed seniority & experience parsers")
     parser.add_argument("--force", action="store_true", help="Re-process even already-enriched jobs")
+    parser.add_argument("--include-nontech", action="store_true", help="Also process jobs already marked is_tech_job=False (skipped by default)")
+    parser.add_argument("--sync-regex-union", action="store_true", help="Offline fast pass: union safe regex skills + platform_tags into tech jobs and re-link roadmaps (no Ollama calls)")
     parser.add_argument("--no-llm", action="store_true", help="Use fixed regex + v3 bridge only (no Ollama)")
     parser.add_argument("--dry-run", action="store_true", help="Print results without modifying files")
     parser.add_argument("--sample-test", action="store_true", help="Dry-run on 8 diverse real jobs across platforms")
@@ -150,6 +154,39 @@ def main() -> None:
     print(f"v3 Roadmap Catalog: {len(catalog.role_tracks)} role tracks, {len(catalog.skill_tracks)} skill tracks")
     print("=" * 68)
 
+    if args.sync_regex_union:
+        jobs = json.loads(args.input.read_text(encoding="utf-8"))
+        print(f"Loaded {len(jobs)} jobs from {args.input} [offline safe-regex union pass].")
+        updated = 0
+        added_total = 0
+        for idx, job in enumerate(jobs):
+            if job.get("is_tech_job") is False:
+                continue
+            title = job.get("title") or ""
+            details = job.get("details") or ""
+            old_skills = list(job.get("skills_and_tools") or [])
+            saved_tags = list(job.get("platform_tags") or [])
+            safe_skills = extract_safe_regex_skills(f"{title}\n{details}")
+            merged = deduplicate_skills(old_skills + safe_skills + saved_tags)
+            if merged != old_skills:
+                updated += 1
+                added_total += max(0, len(merged) - len(old_skills))
+                if not dry_run:
+                    bridge = catalog.link_job(merged, list(job.get("matched_tracks") or []))
+                    job["skills_and_tools"] = merged
+                    job["matched_tracks"] = bridge["matched_tracks"]
+                    job["matched_skill_tracks"] = bridge["matched_skill_tracks"]
+                    job["roadmap_skill_links"] = bridge["roadmap_skill_links"]
+                    jobs[idx] = normalize_job_record(job)
+        if not dry_run and updated > 0:
+            atomic_write_json(args.input, jobs)
+            print(f"[Saved] Updated {updated} tech job(s) (+{added_total} skill hits) in {args.input}.")
+            if args.input.resolve() == JOBS_JSON_FILE.resolve():
+                export_csv(jobs, JOBS_CSV_FILE)
+        else:
+            print(f"[{'DRY RUN' if dry_run else 'Done'}] {updated} tech job(s) would gain +{added_total} skill hits.")
+        return
+
     if use_llm:
         ok, msg = check_ollama_available(ollama_url=args.ollama_url, model=args.model)
         if not ok:
@@ -162,13 +199,19 @@ def main() -> None:
     if args.sample_test:
         target_indices = pick_diverse_sample(jobs)
     else:
+        skipped_nontech = 0
         target_indices = []
         for idx, job in enumerate(jobs):
+            if not args.include_nontech and job.get("is_tech_job") is False:
+                skipped_nontech += 1
+                continue
             if not args.force and job.get("skills_source") == target_source:
                 continue
             if args.only_zero_skills and job.get("skills_and_tools"):
                 continue
             target_indices.append(idx)
+        if skipped_nontech:
+            print(f"Skipping {skipped_nontech} non-tech job(s) (pass --include-nontech to re-check them).")
         if args.limit is not None:
             target_indices = target_indices[:args.limit]
 
@@ -191,7 +234,8 @@ def main() -> None:
             old_skills = job.get("skills_and_tools") or []
             old_exp = job.get("years_of_experience")
             old_sen = job.get("seniority_level")
-            extra = old_skills if not details.strip() else None
+            saved_tags = job.get("platform_tags") or []
+            extra = saved_tags if saved_tags else (old_skills if not details.strip() else None)
 
             t0 = time.time()
             intel = extract_job_intelligence(

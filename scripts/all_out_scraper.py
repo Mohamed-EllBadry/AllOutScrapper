@@ -257,6 +257,7 @@ def normalize_job_record(job: dict) -> dict:
         "workplace": str(job.get("workplace") or "On-site"),
         "seniority_level": str(job.get("seniority_level") or "Experienced"),
         "is_tech_job": bool(job.get("is_tech_job", True)),
+        "platform_tags": [str(t).strip() for t in (job.get("platform_tags") or []) if str(t).strip()],
         "skills_and_tools": list(job.get("skills_and_tools") or []),
         "matched_tracks": list(job.get("matched_tracks") or []),
         "matched_skill_tracks": list(job.get("matched_skill_tracks") or []),
@@ -535,6 +536,7 @@ def parse_wuzzuf_page(page, job_url: str, job_id: str, location_default: str) ->
         "workplace": workplace,
         "seniority_level": seniority,
         "is_tech_job": intel["is_tech_job"],
+        "platform_tags": board_skills,
         "skills_and_tools": skills,
         "matched_tracks": intel["matched_tracks"],
         "matched_skill_tracks": intel["matched_skill_tracks"],
@@ -663,10 +665,18 @@ def build_jobspy_record(row, existing_jobs: dict, location_default: str) -> dict
     sal_min = clean_val(row.get("min_amount"))
     sal_max = clean_val(row.get("max_amount"))
 
+    raw_platform_skills = clean_val(row.get("skills"))
+    if isinstance(raw_platform_skills, list):
+        platform_tags = [str(s).strip() for s in raw_platform_skills if s]
+    elif isinstance(raw_platform_skills, str) and raw_platform_skills.strip():
+        platform_tags = [s.strip() for s in raw_platform_skills.split(",") if s.strip()]
+    else:
+        platform_tags = []
+
     intel = extract_job_intelligence(
         title=title,
         description=desc,
-        extra_skills=clean_val(row.get("skills")),
+        extra_skills=platform_tags,
         use_llm=_LLM_ACTIVE,
         model=OLLAMA_MODEL,
     )
@@ -682,6 +692,7 @@ def build_jobspy_record(row, existing_jobs: dict, location_default: str) -> dict
         "workplace": workplace,
         "seniority_level": extract_seniority(title, clean_val(row.get("job_level"))),
         "is_tech_job": intel["is_tech_job"],
+        "platform_tags": platform_tags,
         "skills_and_tools": intel["skills_and_tools"],
         "matched_tracks": intel["matched_tracks"],
         "matched_skill_tracks": intel["matched_skill_tracks"],
